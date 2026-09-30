@@ -24,8 +24,8 @@ jobs:
           cache: npm
 
       - run: npm ci
-      - run: npm run build
       - run: npm run typecheck
+      - run: npm run build
 
       - id: version
         uses: actions/github-script@v7
@@ -42,47 +42,94 @@ jobs:
             core.setOutput('version', version);
             core.setOutput('tag', tag);
 
-      - id: release_check
+      - id: pack
+        run: npm pack --json > pack-output.json
+
+      - id: pack_meta
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const data = JSON.parse(fs.readFileSync('pack-output.json', 'utf8'));
+
+            if (!Array.isArray(data) || !data[0]?.filename) {
+              core.setFailed('npm pack output is missing the generated filename');
+              return;
+            }
+
+            const assetName = data[0].filename;
+            const assetPath = path.join(process.cwd(), assetName);
+
+            core.setOutput('asset_name', assetName);
+            core.setOutput('asset_path', assetPath);
+
+      - id: release
         uses: actions/github-script@v7
         with:
           script: |
             const tag = '${{ steps.version.outputs.tag }}';
 
             try {
-              await github.rest.repos.getReleaseByTag({
+              const existingRelease = await github.rest.repos.getReleaseByTag({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
                 tag
               });
 
-              core.setOutput('exists', 'true');
+              core.setOutput('release_id', String(existingRelease.data.id));
             } catch (error) {
               if (error.status === 404) {
-                core.setOutput('exists', 'false');
+                const createdRelease = await github.rest.repos.createRelease({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  tag_name: tag,
+                  name: tag,
+                  generate_release_notes: true,
+                  draft: false,
+                  prerelease: false
+                });
+
+                core.setOutput('release_id', String(createdRelease.data.id));
                 return;
               }
 
               throw error;
             }
 
-      - name: Release already exists
-        if: steps.release_check.outputs.exists == 'true'
-        run: |
-          echo "Release ${{ steps.version.outputs.tag }} already exists. Nothing to do."
-
-      - name: Create GitHub Release
-        if: steps.release_check.outputs.exists != 'true'
+      - id: asset_check
         uses: actions/github-script@v7
         with:
           script: |
-            const tag = '${{ steps.version.outputs.tag }}';
+            const releaseId = Number('${{ steps.release.outputs.release_id }}');
+            const assetName = '${{ steps.pack_meta.outputs.asset_name }}';
 
-            await github.rest.repos.createRelease({
+            const assets = await github.paginate(github.rest.repos.listReleaseAssets, {
               owner: context.repo.owner,
               repo: context.repo.repo,
-              tag_name: tag,
-              name: tag,
-              generate_release_notes: true,
-              draft: false,
-              prerelease: false
+              release_id: releaseId
+            });
+
+            if (assets.some((asset) => asset.name === assetName)) {
+              throw new Error(`Asset ${assetName} already exists on release ${releaseId}`);
+            }
+
+      - name: Upload release artifact
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('node:fs');
+            const releaseId = Number('${{ steps.release.outputs.release_id }}');
+            const assetName = '${{ steps.pack_meta.outputs.asset_name }}';
+            const assetPath = '${{ steps.pack_meta.outputs.asset_path }}';
+
+            await github.rest.repos.uploadReleaseAsset({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              release_id: releaseId,
+              name: assetName,
+              headers: {
+                'content-type': 'application/gzip'
+              },
+              data: fs.readFileSync(assetPath)
             });
