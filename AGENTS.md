@@ -12,7 +12,8 @@
 - `npm run build` compiles `src/` to `dist/` with `tsc`.
 - `npm run typecheck` runs `tsc --noEmit`.
 - `npm run dev` runs `tsx --watch src/index.ts`.
-- There is no `npm test` script and no lint script.
+- `npm test` runs `tsx --test src/*.test.ts src/*/*.test.ts`.
+- There is no lint script.
 - Focused tests are `node:test` files under `src/**/*.test.ts`; run one with `npx tsx --test src/config.test.ts`.
 
 ## Testing And Verification
@@ -29,19 +30,21 @@
 
 ## Tool Conventions
 
-- Follow the existing tool shape: `server.tool(name, description, schema, async handler)`.
+- Follow the existing tool shape: `server.tool(name, description, schema, annotations, async handler)`, with `annotations` based on `READ_ONLY`, `ADDITIVE` or `DESTRUCTIVE` from `src/tools/annotations.ts`.
 - Tool names are always prefixed `phabricator_`.
 - Use `jsonCoerce()` for object/record/array inputs that MCP clients may send as JSON strings.
 - Edit-style tools build Conduit transaction arrays shaped like `{ type: string, value: unknown }[]`.
-- Tool responses are returned as MCP text content with JSON payloads: `{ content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] }`.
+- Tool responses are returned via `jsonResult(result)` from `src/tools/result.ts` (compact JSON, null/empty properties dropped).
 
 ## Docs Sync Rules
 
-- When adding, removing, or changing tools, update all three verified sources together:
+- When adding, removing, or changing tools, update all of these together:
 - `src/tools/index.ts` for registration.
+- `src/tools/availability.ts` for the Conduit methods the tool calls, so it is hidden on instances without them.
 - `README.md` for tool tables, examples, and the read-only permission allowlist.
 - `docs/index.html` for the static docs site.
-- In `docs/index.html`, tool counts appear in multiple places including `og:description`, JSON-LD, heading copy, FAQ copy, and the tool grid; keep them in sync.
+- The site (`docs/index.html`) is a single static HTML file served via GitHub Pages. Neither it nor the README gives a tool count: which tools an instance gets depends on the Conduit methods it offers.
+- Before opening a pull request, check the change against a real Phabricator as `CONTRIBUTING.md` describes: unit tests cannot see a method, parameter or transaction type that the instance does not accept.
 
 ## High-Value Files
 

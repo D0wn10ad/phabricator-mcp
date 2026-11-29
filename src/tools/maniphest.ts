@@ -2,6 +2,8 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { ConduitClient } from '../client/conduit.js';
 import { z } from 'zod';
 import { jsonCoerce } from './coerce.js';
+import { jsonResult } from './result.js';
+import { ADDITIVE, DESTRUCTIVE, READ_ONLY } from './annotations.js';
 
 /**
  * Resolve revision identifiers (e.g. "D223125", "PHID-DREV-xxx") to PHIDs.
@@ -74,6 +76,18 @@ async function linkRevisionsToTask(
   }
   return results;
 }
+
+// The maniphest.edit transaction for a task's due date (phlab's Deadline
+// field), the same key maniphest.search reports it under.
+const DUE_DATE_TRANSACTION = 'maniphest:deadline';
+
+// A date, or an epoch in seconds. Phabricator checks the date is real and reads
+// it in the caller's timezone. Digit strings are refused, not coerced: a date
+// sent as "20261120" would otherwise become an epoch in 1970.
+const dueDateSchema = z.union([
+  z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Expected a date as YYYY-MM-DD'),
+  z.number().int().positive(),
+]);
 
 /**
  * Phabricator custom fields are only editable when the task's subtype matches
@@ -182,10 +196,12 @@ export function registerManiphestTools(server: McpServer, client: ConduitClient)
       limit: z.coerce.number().max(100).optional().describe('Maximum results (max 100)'),
       after: z.string().optional().describe('Cursor for next-page pagination'),
       before: z.string().optional().describe('Cursor for previous-page pagination'),
+      includeEmptyCustomFields: z.boolean().optional().describe('Also return custom fields that have no value, as null, to see every custom field key a task can take'),
     },
-    async (params) => {
+    READ_ONLY,
+    async ({ includeEmptyCustomFields, ...params }) => {
       const result = await client.call('maniphest.search', params);
-      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+      return jsonResult(result, { keepEmptyCustomFields: includeEmptyCustomFields });
     },
   );
 
@@ -210,9 +226,10 @@ export function registerManiphestTools(server: McpServer, client: ConduitClient)
       space: z.string().optional().describe('Space PHID to place the task in (for multi-space installations)'),
       comment: z.string().optional().describe('Initial comment on the task (supports Remarkup)'),
       customFields: jsonCoerce(z.record(z.string(), z.unknown())).optional().describe(
-        'Custom field transactions. Keys are transaction types (e.g. "custom.my-field"), values are the field values. Check your Phabricator Conduit console (conduit/method/maniphest.edit/) for available fields.'
+        'Custom field transactions. Keys are transaction types (e.g. "custom.my-field"), values are the field values. phabricator_task_search with includeEmptyCustomFields: true lists every key.'
       ),
     },
+    ADDITIVE,
     async (params) => {
       const transactions: Array<{ type: string; value: unknown }> = [
         { type: 'title', value: params.title },
@@ -281,7 +298,7 @@ export function registerManiphestTools(server: McpServer, client: ConduitClient)
       }
 
       const output = Object.keys(extras).length > 0 ? { ...result, ...extras } : result;
-      return { content: [{ type: 'text', text: JSON.stringify(output, null, 2) }] };
+      return jsonResult(output);
     },
   );
 
@@ -310,13 +327,17 @@ export function registerManiphestTools(server: McpServer, client: ConduitClient)
       addRevisionIDs: z.array(z.string()).optional().describe('Differential revision IDs to link (e.g. ["D223125"] or ["PHID-DREV-xxx"]). Creates a bidirectional link between the revision and the task.'),
       removeRevisionIDs: z.array(z.string()).optional().describe('Differential revision IDs to unlink (e.g. ["D223125"] or ["PHID-DREV-xxx"]).'),
       points: z.coerce.number().nullable().optional().describe('Story points value (null to clear)'),
+      dueDate: dueDateSchema.nullable().optional().describe(
+        'Due date (the task\'s Deadline): "YYYY-MM-DD", read as the start of that day in your Phabricator timezone as the web form sets it; null removes it. Use the date form: an epoch in seconds is accepted only to copy one back from maniphest:deadline.epoch, since a computed epoch is easily a day out in another timezone. Always send the full year; if the user gave none, say which year you used. Phabricator posts a reminder on the task a day before. Shown by phabricator_task_search as maniphest:deadline.'
+      ),
       columnPHID: z.string().optional().describe('Move to workboard column'),
       space: z.string().optional().describe('Space PHID to move the task to (for multi-space installations)'),
       comment: z.string().optional().describe('Add a comment alongside the edit (supports Remarkup)'),
       customFields: jsonCoerce(z.record(z.string(), z.unknown())).optional().describe(
-        'Custom field transactions. Keys are transaction types (e.g. "custom.my-field"), values are the field values. Check your Phabricator Conduit console (conduit/method/maniphest.edit/) for available fields.'
+        'Custom field transactions. Keys are transaction types (e.g. "custom.my-field"), values are the field values. phabricator_task_search with includeEmptyCustomFields: true lists every key.'
       ),
     },
+    DESTRUCTIVE,
     async (params) => {
       const transactions: Array<{ type: string; value: unknown }> = [];
 
@@ -371,8 +392,13 @@ export function registerManiphestTools(server: McpServer, client: ConduitClient)
       if (params.points !== undefined) {
         transactions.push({ type: 'points', value: params.points });
       }
+      if (params.dueDate !== undefined) {
+        // phlab's Deadline field; on a Phabricator without its maniphest.edit
+        // support, the whole edit fails with "invalid type" and nothing changes.
+        transactions.push({ type: DUE_DATE_TRANSACTION, value: params.dueDate });
+      }
       if (params.columnPHID !== undefined) {
-        transactions.push({ type: 'column', value: [{ columnPHID: params.columnPHID }] });
+        transactions.push({ type: 'column', value: [params.columnPHID] });
       }
       if (params.space !== undefined) {
         transactions.push({ type: 'space', value: params.space });
@@ -424,7 +450,7 @@ export function registerManiphestTools(server: McpServer, client: ConduitClient)
         ? { ...(result !== undefined ? { task: result } : {}), ...extras }
         : result;
 
-      return { content: [{ type: 'text', text: JSON.stringify(output, null, 2) }] };
+      return jsonResult(output);
     },
   );
 
@@ -436,12 +462,13 @@ export function registerManiphestTools(server: McpServer, client: ConduitClient)
       objectIdentifier: z.string().describe('Task PHID or ID (e.g., "T123")'),
       comment: z.string().describe('Comment text (supports Remarkup)'),
     },
+    ADDITIVE,
     async (params) => {
       const result = await client.call('maniphest.edit', {
         objectIdentifier: params.objectIdentifier,
         transactions: [{ type: 'comment', value: params.comment }],
       });
-      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+      return jsonResult(result);
     },
   );
 
@@ -450,9 +477,10 @@ export function registerManiphestTools(server: McpServer, client: ConduitClient)
     'phabricator_task_status_search',
     'List all available task statuses configured on this Phabricator instance',
     {},
+    READ_ONLY,
     async () => {
       const result = await client.call('maniphest.status.search');
-      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+      return jsonResult(result);
     },
   );
 
@@ -461,9 +489,10 @@ export function registerManiphestTools(server: McpServer, client: ConduitClient)
     'phabricator_task_priority_search',
     'List all available task priorities configured on this Phabricator instance',
     {},
+    READ_ONLY,
     async () => {
       const result = await client.call('maniphest.priority.search');
-      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+      return jsonResult(result);
     },
   );
 

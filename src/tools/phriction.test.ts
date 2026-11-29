@@ -11,7 +11,7 @@ describe('registerPhrictionTools', () => {
   it('registers document info and proxies requests to phriction.info', async () => {
     const tools: Array<{ name: string; handler: ToolHandler }> = [];
     const server = {
-      tool(name: string, _description: string, _schema: unknown, handler: ToolHandler) {
+      tool(name: string, _description: string, _schema: unknown, _annotations: unknown, handler: ToolHandler) {
         tools.push({ name, handler });
       },
     } as unknown as McpServer;
@@ -43,14 +43,14 @@ describe('registerPhrictionTools', () => {
     const response = await documentInfo.handler({ slug: 'projects/myproject/' });
 
     assert.deepStrictEqual(response, {
-      content: [{ type: 'text', text: JSON.stringify({ method: 'phriction.info', params: { slug: 'projects/myproject/' } }, null, 2) }],
+      content: [{ type: 'text', text: JSON.stringify({ method: 'phriction.info', params: { slug: 'projects/myproject/' } }) }],
     });
   });
 
   it('registers remarkup process and proxies requests to remarkup.process', async () => {
     const tools: Array<{ name: string; schema: unknown; handler: ToolHandler }> = [];
     const server = {
-      tool(name: string, _description: string, schema: unknown, handler: ToolHandler) {
+      tool(name: string, _description: string, schema: unknown, _annotations: unknown, handler: ToolHandler) {
         tools.push({ name, schema, handler });
       },
     } as unknown as McpServer;
@@ -94,7 +94,7 @@ describe('registerPhrictionTools', () => {
             context: 'phriction',
             contents: ['= Title =', 'Some **Remarkup** content'],
           },
-        }, null, 2),
+        }),
       }],
     });
   });

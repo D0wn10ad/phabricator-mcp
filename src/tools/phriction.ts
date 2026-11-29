@@ -2,6 +2,8 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { ConduitClient } from '../client/conduit.js';
 import { z } from 'zod';
 import { jsonCoerce } from './coerce.js';
+import { jsonResult } from './result.js';
+import { ADDITIVE, DESTRUCTIVE, READ_ONLY } from './annotations.js';
 
 export function registerPhrictionTools(server: McpServer, client: ConduitClient) {
   // Search wiki documents
@@ -32,9 +34,10 @@ export function registerPhrictionTools(server: McpServer, client: ConduitClient)
       after: z.string().optional().describe('Cursor for next-page pagination'),
       before: z.string().optional().describe('Cursor for previous-page pagination'),
     },
+    READ_ONLY,
     async (params) => {
       const result = await client.call('phriction.document.search', params);
-      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+      return jsonResult(result);
     },
   );
 
@@ -45,9 +48,10 @@ export function registerPhrictionTools(server: McpServer, client: ConduitClient)
     {
       slug: z.string().describe('Document slug/path (e.g., "projects/myproject/")'),
     },
+    READ_ONLY,
     async (params) => {
       const result = await client.call('phriction.info', params);
-      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+      return jsonResult(result);
     },
   );
 
@@ -61,9 +65,10 @@ export function registerPhrictionTools(server: McpServer, client: ConduitClient)
       content: z.string().describe('Document content (Remarkup)'),
       description: z.string().optional().describe('Edit description/summary'),
     },
+    ADDITIVE,
     async (params) => {
       const result = await client.call('phriction.create', params);
-      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+      return jsonResult(result);
     },
   );
 
@@ -77,9 +82,10 @@ export function registerPhrictionTools(server: McpServer, client: ConduitClient)
       content: z.string().optional().describe('New document content (Remarkup)'),
       description: z.string().optional().describe('Edit description/summary'),
     },
+    DESTRUCTIVE,
     async (params) => {
       const result = await client.call('phriction.edit', params);
-      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+      return jsonResult(result);
     },
   );
 
@@ -91,12 +97,13 @@ export function registerPhrictionTools(server: McpServer, client: ConduitClient)
       objectIdentifier: z.string().describe('Document slug, PHID, or ID (e.g., "projects/myproject/")'),
       comment: z.string().describe('Comment text (supports Remarkup)'),
     },
+    ADDITIVE,
     async (params) => {
       const result = await client.call('phriction.document.edit', {
         objectIdentifier: params.objectIdentifier,
         transactions: [{ type: 'comment', value: params.comment }],
       });
-      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+      return jsonResult(result);
     },
   );
 
@@ -107,9 +114,10 @@ export function registerPhrictionTools(server: McpServer, client: ConduitClient)
       context: z.enum(['phriction', 'maniphest', 'differential', 'phame', 'feed', 'diffusion']).describe('Phabricator rendering context'),
       contents: jsonCoerce(z.array(z.string())).describe('One or more Remarkup strings to process'),
     },
+    READ_ONLY,
     async (params) => {
       const result = await client.call('remarkup.process', params);
-      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+      return jsonResult(result);
     },
   );
 }

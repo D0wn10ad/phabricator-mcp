@@ -1,7 +1,14 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import type { ConduitClient } from '../client/conduit.js';
+import { ConduitError, type ConduitClient } from '../client/conduit.js';
 import { z } from 'zod';
 import { jsonCoerce } from './coerce.js';
+import { jsonResult } from './result.js';
+import { ADDITIVE, DESTRUCTIVE, READ_ONLY } from './annotations.js';
+
+const revisionID = z.preprocess(
+  (val) => (typeof val === 'string' ? val.replace(/^D/i, '') : val),
+  z.coerce.number(),
+);
 
 export function registerDifferentialTools(server: McpServer, client: ConduitClient) {
   // Search revisions
@@ -36,16 +43,17 @@ export function registerDifferentialTools(server: McpServer, client: ConduitClie
       after: z.string().optional().describe('Cursor for next-page pagination'),
       before: z.string().optional().describe('Cursor for previous-page pagination'),
     },
+    READ_ONLY,
     async (params) => {
       const result = await client.call('differential.revision.search', params);
-      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+      return jsonResult(result);
     },
   );
 
   // Edit revision
   server.tool(
     'phabricator_revision_edit',
-    'Edit a Differential revision. Supports actions like accept, reject, abandon, request-review, plan-changes, and commandeer. Can also add/remove reviewers, subscribers, and comments.',
+    'Edit a Differential revision. Supports actions like accept, reject, abandon, request-review, plan-changes, and commandeer, and accepting or requesting changes for chosen reviewers only (acceptAs, rejectAs). Can also add/remove reviewers, subscribers, and comments.',
     {
       objectIdentifier: z.string().describe('Revision PHID or ID (e.g., "D123")'),
       title: z.string().optional().describe('New title'),
@@ -58,6 +66,12 @@ export function registerDifferentialTools(server: McpServer, client: ConduitClie
       removeProjectPHIDs: z.array(z.string()).optional().describe('Remove projects'),
       comment: z.string().optional().describe('Add a comment'),
       action: z.enum(['accept', 'reject', 'abandon', 'reclaim', 'reopen', 'request-review', 'resign', 'commandeer', 'plan-changes', 'close']).optional().describe('Revision action to take. Each action is sent as its own transaction type with value true.'),
+      acceptAs: z.array(z.string()).min(1).optional().describe(
+        'Accept on behalf of only these reviewers, as the web UI\'s "Accept as" checkboxes do: ["self"] accepts for you alone and never for a group you belong to; add project or package PHIDs to accept for those too. "self" stands for your own user PHID. Use instead of action "accept", which accepts for every group you belong to. Cannot be combined with action or rejectAs. Each PHID must be a reviewer you could tick under "Accept as" in the web UI. Needs Freelancer\'s Phabricator extension (the accept.as transaction); a Phabricator without it refuses the whole edit.',
+      ),
+      rejectAs: z.array(z.string()).min(1).optional().describe(
+        'Request changes on behalf of only these reviewers: ["self"] alone requests changes for you only and leaves every group you belong to as it was, so it never overwrites a group another member accepted; add project or package PHIDs to request changes for those too. "self" stands for your own user PHID. Use instead of action "reject", which requests changes for every group you belong to. Cannot be combined with action or acceptAs. Each PHID must be yourself or a reviewer you have authority over. Needs Freelancer\'s Phabricator extension (the reject.as transaction); a Phabricator without it refuses the whole edit.',
+      ),
       draft: z.boolean().optional().describe('Hold revision as draft (true) or release from draft (false)'),
       addSubscriberPHIDs: z.array(z.string()).optional().describe('Subscriber PHIDs to add'),
       removeSubscriberPHIDs: z.array(z.string()).optional().describe('Subscriber PHIDs to remove'),
@@ -69,7 +83,22 @@ export function registerDifferentialTools(server: McpServer, client: ConduitClie
       addChildPHIDs: z.array(z.string()).optional().describe('Child revision PHIDs to add (dependents)'),
       removeChildPHIDs: z.array(z.string()).optional().describe('Child revision PHIDs to remove'),
     },
+    DESTRUCTIVE,
     async (params) => {
+      const reviewActions = (['action', 'acceptAs', 'rejectAs'] as const).filter((key) => params[key] !== undefined);
+      if (reviewActions.length > 1) {
+        throw new Error(`${reviewActions.join(' and ')} cannot be combined: Phabricator allows one review action per edit.`);
+      }
+
+      // "self" in acceptAs or rejectAs stands for the caller's own PHID.
+      const resolveSelf = async (reviewers: string[]): Promise<string[]> => {
+        if (reviewers.includes('self')) {
+          const viewer = await client.call<{ phid: string }>('user.whoami');
+          reviewers = reviewers.map((phid) => (phid === 'self' ? viewer.phid : phid));
+        }
+        return [...new Set(reviewers)];
+      };
+
       const transactions: Array<{ type: string; value: unknown }> = [];
 
       if (params.title !== undefined) {
@@ -101,6 +130,16 @@ export function registerDifferentialTools(server: McpServer, client: ConduitClie
       }
       if (params.action !== undefined) {
         transactions.push({ type: params.action, value: true });
+      }
+      if (params.acceptAs !== undefined) {
+        // phlab's accept.as; on a Phabricator without it, the whole edit fails
+        // with "invalid type" and nothing changes.
+        transactions.push({ type: 'accept.as', value: await resolveSelf(params.acceptAs) });
+      }
+      if (params.rejectAs !== undefined) {
+        // phlab's reject.as; on a Phabricator without it, the whole edit fails
+        // with "invalid type" and nothing changes.
+        transactions.push({ type: 'reject.as', value: await resolveSelf(params.rejectAs) });
       }
       if (params.draft !== undefined) {
         transactions.push({ type: 'draft', value: params.draft });
@@ -140,7 +179,7 @@ export function registerDifferentialTools(server: McpServer, client: ConduitClie
         objectIdentifier: params.objectIdentifier,
         transactions,
       });
-      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+      return jsonResult(result);
     },
   );
 
@@ -151,6 +190,7 @@ export function registerDifferentialTools(server: McpServer, client: ConduitClie
     {
       diffID: z.coerce.number().describe('The diff ID (numeric, e.g., 1392561). Use phabricator_diff_search to find this from a revision.'),
     },
+    READ_ONLY,
     async (params) => {
       const result = await client.call<string>('differential.getrawdiff', {
         diffID: params.diffID,
@@ -178,9 +218,10 @@ export function registerDifferentialTools(server: McpServer, client: ConduitClie
       after: z.string().optional().describe('Cursor for next-page pagination'),
       before: z.string().optional().describe('Cursor for previous-page pagination'),
     },
+    READ_ONLY,
     async (params) => {
       const result = await client.call('differential.diff.search', params);
-      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+      return jsonResult(result);
     },
   );
 
@@ -191,38 +232,153 @@ export function registerDifferentialTools(server: McpServer, client: ConduitClie
     {
       revision_id: z.coerce.number().describe('Numeric revision ID (e.g., 123). Do not include the "D" prefix.'),
     },
+    READ_ONLY,
     async (params) => {
       const result = await client.call('differential.getcommitpaths', {
         revision_id: params.revision_id,
       });
-      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+      return jsonResult(result);
     },
   );
 
-  // Create inline comment on a diff
+  // Create inline comment on a diff, or reply to one
   server.tool(
     'phabricator_revision_inline_comment',
-    'Create an inline comment on a specific line of a Differential diff. The comment will appear as a draft — publish it by calling phabricator_revision_edit with a comment on the same revision.',
+    'Create a draft inline comment on a Differential diff, optionally highlighting a character range and attaching a suggested edit, or a draft reply to a published inline comment (replyToInlineID). Drafts are visible only to you until you call phabricator_revision_inline_publish; a plain comment via phabricator_revision_edit does NOT publish them. Ranges, suggestions and replies need the differential.inline.* Conduit extension; without it, plain line comments fall back to differential.createinline.',
     {
-      revisionID: z.coerce.number().describe('Numeric revision ID (e.g., 123). Do not include the "D" prefix.'),
-      diffID: z.coerce.number().describe('Diff ID to comment on. Use phabricator_diff_search to find this.'),
-      filePath: z.string().describe('Path to the file being commented on'),
-      lineNumber: z.coerce.number().describe('Line number in the file'),
-      lineLength: z.coerce.number().optional().describe('Number of lines the comment spans (default: 0 for single line)'),
+      revisionID: revisionID.describe('Revision ID (e.g., 123 or "D123")'),
+      diffID: z.coerce.number().optional().describe('Diff ID to comment on. Defaults to the revision\'s active diff.'),
+      filePath: z.string().optional().describe('Path to the file being commented on. Required unless replying.'),
+      lineNumber: z.coerce.number().optional().describe('First line of the comment. Required unless replying.'),
+      lineLength: z.coerce.number().optional().describe('How many more lines the comment spans after lineNumber (default: 0, a single line)'),
       content: z.string().describe('Comment text (supports Remarkup)'),
       isNewFile: z.boolean().optional().describe('Whether the line number refers to the new file (true) or old file (false). Default: true'),
+      startOffset: z.coerce.number().optional().describe('0-based column on the first line where the highlighted range starts, counted as the web UI shows it (each tab is up to 2 columns). Requires endOffset.'),
+      endOffset: z.coerce.number().optional().describe('Exclusive column on the last line where the highlighted range ends. Requires startOffset.'),
+      suggestionText: z.string().optional().describe('Suggested replacement for the commented lines on the new side. "" suggests deleting them. Needs a diff uploaded with full context, as arc diff does.'),
+      replyToInlineID: z.coerce.number().optional().describe('Reply to this published inline comment (its "id" from phabricator_revision_inline_search), as "Reply" does in the web UI. The reply goes on the same diff, side and lines as that comment and is threaded under it, so leave out diffID, filePath, lineNumber, lineLength and isNewFile (any given must match the comment). A reply cannot have startOffset, endOffset or suggestionText. You cannot reply to a draft, including your own: edit it instead.'),
     },
+    ADDITIVE,
     async (params) => {
-      const result = await client.call('differential.createinline', {
+      // A reply takes its place from the comment it answers, so send no
+      // defaults: Phabricator rejects a place that differs from the parent's.
+      // No differential.createinline fallback either: it cannot thread.
+      if (params.replyToInlineID !== undefined) {
+        return jsonResult(await client.call('differential.inline.create', { ...params }));
+      }
+      if (params.filePath === undefined || params.lineNumber === undefined) {
+        throw new Error('filePath and lineNumber are required unless replyToInlineID is given.');
+      }
+
+      const base = {
         revisionID: params.revisionID,
         diffID: params.diffID,
         filePath: params.filePath,
         lineNumber: params.lineNumber,
         lineLength: params.lineLength ?? 0,
         content: params.content,
-        isNewFile: (params.isNewFile ?? true) ? 1 : 0,
-      });
-      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+        isNewFile: params.isNewFile ?? true,
+      };
+      const extended = params.startOffset !== undefined
+        || params.endOffset !== undefined
+        || params.suggestionText !== undefined;
+
+      let result: unknown;
+      try {
+        result = await client.call('differential.inline.create', {
+          ...base,
+          startOffset: params.startOffset,
+          endOffset: params.endOffset,
+          suggestionText: params.suggestionText,
+        });
+      } catch (error) {
+        if (extended || !(error instanceof ConduitError) || error.code !== 'ERR-CONDUIT-CALL') {
+          throw error;
+        }
+        result = await client.call('differential.createinline', {
+          ...base,
+          isNewFile: base.isNewFile ? 1 : 0,
+        });
+      }
+      return jsonResult(result);
+    },
+  );
+
+  // Search inline comments
+  server.tool(
+    'phabricator_revision_inline_search',
+    'List inline comments on a Differential revision with their side (isNewFile), line range, character range, suggested edit and Done state. Returns every published comment plus your own drafts, newest first. Needs the differential.inline.* Conduit extension.',
+    {
+      revisionID: revisionID.describe('Revision ID (e.g., 123 or "D123")'),
+      limit: z.coerce.number().max(100).optional().describe('Maximum results (max 100)'),
+      after: z.string().optional().describe('Cursor for next-page pagination'),
+      before: z.string().optional().describe('Cursor for previous-page pagination'),
+    },
+    READ_ONLY,
+    async (params) => {
+      const result = await client.call('differential.inline.search', params);
+      return jsonResult(result);
+    },
+  );
+
+  // Publish draft inline comments
+  server.tool(
+    'phabricator_revision_inline_publish',
+    'Publish your draft inline comments on a Differential revision, with an optional top-level comment, as one review: the same as pressing "Submit" in the web UI. Also publishes pending "Done" changes you made as the revision author. Without inlineIDs, EVERY draft you have on the revision is published, including ones started in a browser. Needs "Can Edit" on the revision and the differential.inline.* Conduit extension. If a call times out, search before retrying: naming an already-published inline fails.',
+    {
+      revisionID: revisionID.describe('Revision ID (e.g., 123 or "D123")'),
+      inlineIDs: z.array(z.coerce.number()).optional().describe('Publish only these draft inline IDs. Omit to publish all your drafts on the revision.'),
+      message: z.string().optional().describe('Top-level review comment (supports Remarkup)'),
+    },
+    DESTRUCTIVE,
+    async (params) => {
+      const result = await client.call('differential.inline.publish', params);
+      return jsonResult(result);
+    },
+  );
+
+  // Check or uncheck Done on an inline comment
+  server.tool(
+    'phabricator_revision_inline_done',
+    'Check or uncheck "Done" on a Differential inline comment. Allowed for the revision author, or for the comment author while it is still a draft. A check by the revision author stays pending (isDonePending) until they next publish, e.g. with phabricator_revision_inline_publish. Needs the differential.inline.* Conduit extension.',
+    {
+      inlineID: z.coerce.number().describe('Inline comment ID (the "id" from phabricator_revision_inline_search)'),
+      isDone: z.boolean().describe('true to mark Done, false to clear it'),
+    },
+    { ...DESTRUCTIVE, idempotentHint: true },
+    async (params) => {
+      const result = await client.call('differential.inline.setdone', params);
+      return jsonResult(result);
+    },
+  );
+
+  // Edit a draft inline comment
+  server.tool(
+    'phabricator_revision_inline_edit',
+    'Replace the text and suggested edit of your own draft inline comment, keeping its place in the diff. Published comments cannot be edited. Needs the differential.inline.* Conduit extension.',
+    {
+      inlineID: z.coerce.number().describe('Your draft inline comment ID (from phabricator_revision_inline_search)'),
+      content: z.string().describe('New comment text (supports Remarkup). May be "" if suggestionText is non-empty.'),
+      suggestionText: z.string().optional().describe('New suggested replacement for the commented lines; "" suggests deleting them. Omitting it REMOVES the current suggestion, so pass it back (from phabricator_revision_inline_search) to keep it. New side only, on a full-context diff as arc diff uploads.'),
+    },
+    { ...DESTRUCTIVE, idempotentHint: true },
+    async (params) => {
+      const result = await client.call('differential.inline.edit', params);
+      return jsonResult(result);
+    },
+  );
+
+  // Delete a draft inline comment
+  server.tool(
+    'phabricator_revision_inline_delete',
+    'Delete your own draft inline comment. Published comments cannot be deleted. Needs the differential.inline.* Conduit extension.',
+    {
+      inlineID: z.coerce.number().describe('Your draft inline comment ID (from phabricator_revision_inline_search)'),
+    },
+    DESTRUCTIVE,
+    async (params) => {
+      const result = await client.call('differential.inline.delete', params);
+      return jsonResult(result);
     },
   );
 }
